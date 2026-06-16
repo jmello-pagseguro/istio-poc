@@ -1,0 +1,63 @@
+apiVersion: networking.istio.io/v1
+kind: Sidecar
+metadata:
+  name: app-1-egress-scope
+  namespace: poc
+spec:
+  workloadSelector:
+    labels:
+      app: app-1
+  egress:
+  - hosts:
+    - "istio-system/*"
+    - "poc/api.github.com"
+---
+apiVersion: networking.istio.io/v1
+kind: ServiceEntry
+metadata:
+  name: se-github
+  namespace: poc
+spec:
+  hosts:
+  - api.github.com
+  ports:
+  - number: 443
+    name: https
+    protocol: HTTPS
+  location: MESH_EXTERNAL
+  resolution: DNS
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: vs-github-egress
+  namespace: poc
+spec:
+  hosts:
+  - api.github.com
+  gateways:
+  - mesh
+  - istio-system/global-egress-gateway
+  tls:
+  - match:
+    - gateways:
+      - mesh # <-- Corrigido para o padrão multilinhas limpo
+      port: 443
+      sniHosts:
+      - api.github.com
+    route:
+    - destination:
+        host: istio-egressgateway.istio-system.svc.cluster.local
+        port:
+          number: 443
+  - match:
+    - gateways:
+      - istio-system/global-egress-gateway # <-- Corrigido aqui também
+      port: 443
+      sniHosts:
+      - api.github.com
+    route:
+    - destination:
+        host: api.github.com
+        port:
+          number: 443

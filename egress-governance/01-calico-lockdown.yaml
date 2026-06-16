@@ -1,0 +1,23 @@
+apiVersion: projectcalico.org/v3
+kind: NetworkPolicy
+metadata:
+  name: deny-direct-internet
+  namespace: poc
+spec:
+  order: 100
+  selector: all()
+  types:
+    - Egress
+  egress:
+    # 1. Permite DNS (UDP 53)
+    - action: Allow
+      protocol: UDP
+      destination:
+        ports: [53]
+    # 2. Permite saída APENAS para o namespace do Egress Gateway
+    - action: Allow
+      destination:
+        namespaceSelector: kubernetes.io/metadata.name == 'istio-system'
+    # 3. Deny implacável para qualquer outro IP ou Porta na internet
+    - action: Deny
+      destination: {}
