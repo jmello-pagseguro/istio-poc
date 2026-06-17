@@ -438,14 +438,165 @@ kubectl exec -it deploy/app-2 -n poc -c netshoot -- curl -I [https://api.github.
 
 ```
 
-### Cenário 3: Tentativa de Bypass L4 (Burlar o Istio usando IP direto)
+### Cenário 3: Tentativa de Bypass L4 & A Ilusão do Proxy Transparente
 
-Se um pod tentar injetar um tráfego TCP direto para a internet externa sem passar pelo motor de DNS e rotas do Envoy (ex: testando ping ou netcat contra o DNS público da Cloudflare):
+Este cenário simula um ataque ou comportamento anômalo onde um pod tenta burlar completamente a malha de serviços do Istio, disparando uma conexão TCP direta para um IP externo da internet (ex: o DNS público da Cloudflare `1.1.1.1` na porta `80`), sem passar pela resolução de nomes ou fluxo de borda.
 
 ```bash
 kubectl exec -it deploy/app-1 -n poc -c netshoot -- nc -w 3 -zv 1.1.1.1 80
-
 ```
 
-* **Resultado:** **Timeout Total** (A conexão morre após 3 segundos).
-* **Explicação:** A regra do Calico intercepta o fluxo diretamente na interface de rede do container e aplica um `DROP` imediato, agindo como a última e mais intransponível linha de defesa.
+- Resultado no terminal: Connection to 1.1.1.1 80 port [tcp/http] succeeded!
+
+    ⚠️ O Diagnóstico (A Ilusão de Ótica do Envoy): Embora o comando nc reporte "Sucesso", o pacote jamais saiu do pod. Como o container está sob a governança do Istio, o par de regras de iptables injetado no Network Namespace do Pod sequestra todo o tráfego de saída das portas de aplicação e redireciona localmente para o proxy Envoy (istio-proxy). O Envoy aceita o handshake TCP local para processar a requisição (gerando o falso positivo no nc), mas descarta os dados imediatamente no BlackHoleCluster por falta de rota cadastrada.
+
+#### 🗺️ Topologia e Ordem de Leitura do Fluxo (The Packet Walk)
+
+Quando uma aplicação tenta disparar um pacote para o mundo externo, o fluxo segue rigorosamente a seguinte ordem cronológica de validação:
+Plaintext
+
++-----------------------------------------------------------------------------------+
+| 1. CAMADA DA APLICAÇÃO (Pod: poc/app-1)                                           |
+|    │                                                                              |
+|    ▼ (Comando: curl [http://1.1.1.1](http://1.1.1.1) ou nc 1.1.1.1 80)                              |
+|                                                                                   |
+| 2. CAMADA DE REDIRECIONAMENTO (Iptables do Pod)                                   |
+|    │                                                                              |
+|    ▼ (Intercepta tráfego de saída e força o desvio para a porta local 15001)       |
+|                                                                                   |
+| 3. CAMADA L7 SCOPE (Istio Sidecar - Envoy)                                        |
+|    │  ▲                                                                           |
+|    │  └── [Avalia o recurso 'Sidecar']: O destino está no escopo de visão?        |
+|    │       - SIM (ex: api.github.com): Permite o tráfego e despacha para o Gateway|
+|    │       - NÃO (ex: 1.1.1.1): Joga no 'BlackHoleCluster'. A conexão morre aqui. |
+|    ▼                                                                              |
++-----+-----------------------------------------------------------------------------+
+      │
+      ▼ (Se o tráfego for legítimo, tenta cruzar a interface virtual veth)
++-----------------------------------------------------------------------------------+
+| 4. CAMADA L4 KERNEL (Host Ubuntu / Calico)                                        |
+|    │  ▲                                                                           |
+|    │  └── [Avalia o recurso 'NetworkPolicy']: O destino é o namespace istio-system? |
+|    │       - SIM: ALLOW (Pacote segue para o barramento da malha)                 |
+|    │       - NÃO (Bypass/IP Direto): DENY/DROP (Kernel mata o fluxo. TIMEOUT)     |
+|    ▼                                                                              |
++-----+-----------------------------------------------------------------------------+
+      │
+      ▼ (Tráfego via mTLS interno trafega com segurança até a borda)
++-----------------------------------------------------------------------------------+
+| 5. CAMADA DE BORDA CENTRALIZADA (Namespace: istio-system)                          |
+|    │                                                                              |
+|    └──► [Istio Egress Gateway]: Valida o VirtualService, extrai o SNI e faz       |
+|                                 o roteamento Passthrough limpo para a internet.   |
++-----------------------------------------------------------------------------------+
+
+#### 🧪 Como Quebrar a Ilusão do Proxy e Provar os Bloqueios
+
+Para auditar e certificar que as duas ferramentas de segurança estão blindando o ambiente, utilize as duas contraprovas abaixo:
+
+##### Contraprova 1: Validando o Bloqueio L7 do Istio (Via Curl)
+Diferente do nc (que testa apenas a abertura do canal TCP), o curl trafega dados reais de aplicação. Ao tentar o bypass via IP direto, o Envoy vai expor o bloqueio explicitamente:
+
+```bash
+kubectl exec -it deploy/app-1 -n poc -c netshoot -- curl -v [http://1.1.1.1](http://1.1.1.1)
+```
+    Resultado: O terminal exibirá um erro HTTP/1.1 502 Bad Gateway com o cabeçalho descritivo server: istio-envoy, provando que o tráfego foi interceptado e guilhotinado internamente pelo proxy.
+
+##### Contraprova 2: Validando a Guilhotina L4 do Calico Puro (Timeout de Kernel)
+Como as portas de aplicação padrão são interceptadas pelo Istio dentro do pod do app, a única forma de ver a política do Calico (01-calico-lockdown.yaml) aplicando um DROP seco no Kernel é disparando o teste a partir de um container isolado da malha do Istio:
+
+```bash
+# 1. Sobe um pod temporário instruindo o Istio a não injetar o sidecar
+kubectl run calico-test --image=nicolaka/netshoot -n poc --overrides='{"metadata":{"labels":{"sidecar.istio.io/inject":"false"}}}' -- rm -f
+
+# 2. Executa o teste de conexão direta a partir dele
+kubectl exec -it calico-test -n poc -- nc -w 3 -zv 1.1.1.1 80
+```
+    Resultado Real do Calico: Timeout Total (A conexão trava por 3 segundos e morre com erro).
+
+    Explicação: Sem o interceptor do Istio para mascarar o handshake, o pacote tenta evadir o cluster direto para a internet real. O Calico lê os metadados do pacote na interface de rede, constata que o destino viola a regra de saída e dropa o fluxo no ato.
+
+#### 🔒 Controle de Tráfego Não-HTTP/HTTPS (TCP Puro: SSH e Bancos de Dados)
+
+Protocolos baseados em TCP Puro, como SSH (Porta 22), SFTP ou conexões diretas de bancos de dados (PostgreSQL, MySQL), representam um desafio de arquitetura: eles não possuem cabeçalhos HTTP e não trafegam o campo SNI (Server Name Indication). Sem essas propriedades de Camada 7, o Istio Egress Gateway fica cego para roteá-los por nome de domínio em portas compartilhadas.
+
+Para estes cenários, adotamos o Padrão de Bypass Controlado (Abordagem A), onde delegamos a segurança de borda de forma cirúrgica para o Calico (L4), instruindo o Istio a ignorar as portas nativas destes protocolos.
+1. Ajuste de Governança L4 (Liberando o IP Destino no Calico)
+
+A equipe de Plataforma/SecOps adiciona uma exceção estrita no arquivo de lockdown, liberando a porta 22 exclusivamente para o bloco de IPs ou CIDR permitidos na internet (ex: servidores de parceiros ou instâncias bastião). Qualquer outro IP de destino tentado pela porta 22 continuará sofrendo um DROP seco.
+
+Modifique o manifesto para o seguinte formato centralizado:
+
+```yaml
+### ./egress-governance/01-calico-lockdown.yaml
+apiVersion: projectcalico.org/v3
+kind: NetworkPolicy
+metadata:
+  name: deny-direct-internet
+  namespace: poc
+spec:
+  order: 100
+  selector: all()
+  types:
+    - Egress
+  egress:
+    - action: Allow
+      protocol: UDP
+      destination:
+        ports: [53] # Mantém DNS livre para resolução
+    - action: Allow
+      destination:
+        namespaceSelector: kubernetes.io/metadata.name == 'istio-system' # Mantém fluxo livre para o Egress Gateway
+    # EXCEÇÃO CONTROLADA TCP: Liberação de SSH restrita por IP de destino
+    - action: Allow
+      protocol: TCP
+      destination:
+        ports: [22]
+        nets:
+          - "203.0.113.50/32" # IP público exato do servidor externo autorizado
+    - action: Deny
+      destination: {} # Bloqueio implacável para o restante da internet
+```
+
+2. Ajuste na Aplicação (Isolando a Porta da Interceptação do Istio)
+
+Para evitar que as regras locais de iptables do Istio sequestrem a conexão e joguem o tráfego TCP no BlackHoleCluster por falta de cabeçalhos L7, as squads de desenvolvimento utilizam uma anotação nativa do Istio diretamente nos metadados do Pod da aplicação.
+
+Exemplo de deploy com bypass local de porta:
+
+```yaml
+### ./apps/app-1-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app-1
+  namespace: poc
+spec:
+  replicas: 1
+  template:
+    metadata:
+      annotations:
+        # Força o Istio a ignorar completamente a porta 22 na saída, passando o controle direto para o Kernel/Calico
+        traffic.sidecar.istio.io/excludeOutboundPorts: "22"
+      labels:
+        app: app-1
+    spec:
+      containers:
+      - name: netshoot
+        image: nicolaka/netshoot
+        command: ["/bin/sleep", "3650d"]
+```
+
+##### Roteiro de Teste do Fluxo TCP Puro (SSH)
+
+Após aplicar a política atualizada do Calico e recriar o deployment com a anotação, execute os testes a partir do pod:
+
+```bash
+# Caso 1: Teste contra o IP Explicitamente Permitido no Calico (Sucesso esperado)
+kubectl exec -it deploy/app-1 -n poc -c netshoot -- nc -w 3 -zv 203.0.113.50 22
+# Retorno: Connection to 203.0.113.50 22 port [tcp/ssh] succeeded!
+
+# Caso 2: Teste contra QUALQUER outro IP SSH na internet (Bypass Bloqueado pelo Calico!)
+kubectl exec -it deploy/app-1 -n poc -c netshoot -- nc -w 3 -zv 8.8.8.8 22
+# Retorno: Timeout total (A conexão trava por 3 segundos e morre no Kernel)
+```
