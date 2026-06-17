@@ -450,46 +450,6 @@ kubectl exec -it deploy/app-1 -n poc -c netshoot -- nc -w 3 -zv 1.1.1.1 80
 
     ⚠️ O Diagnóstico (A Ilusão de Ótica do Envoy): Embora o comando nc reporte "Sucesso", o pacote jamais saiu do pod. Como o container está sob a governança do Istio, o par de regras de iptables injetado no Network Namespace do Pod sequestra todo o tráfego de saída das portas de aplicação e redireciona localmente para o proxy Envoy (istio-proxy). O Envoy aceita o handshake TCP local para processar a requisição (gerando o falso positivo no nc), mas descarta os dados imediatamente no BlackHoleCluster por falta de rota cadastrada.
 
-#### 🗺️ Topologia e Ordem de Leitura do Fluxo (The Packet Walk)
-
-Quando uma aplicação tenta disparar um pacote para o mundo externo, o fluxo segue rigorosamente a seguinte ordem cronológica de validação:
-Plaintext
-
-+-----------------------------------------------------------------------------------+
-| 1. CAMADA DA APLICAÇÃO (Pod: poc/app-1)                                           |
-|    │                                                                              |
-|    ▼ (Comando: curl [http://1.1.1.1](http://1.1.1.1) ou nc 1.1.1.1 80)                              |
-|                                                                                   |
-| 2. CAMADA DE REDIRECIONAMENTO (Iptables do Pod)                                   |
-|    │                                                                              |
-|    ▼ (Intercepta tráfego de saída e força o desvio para a porta local 15001)       |
-|                                                                                   |
-| 3. CAMADA L7 SCOPE (Istio Sidecar - Envoy)                                        |
-|    │  ▲                                                                           |
-|    │  └── [Avalia o recurso 'Sidecar']: O destino está no escopo de visão?        |
-|    │       - SIM (ex: api.github.com): Permite o tráfego e despacha para o Gateway|
-|    │       - NÃO (ex: 1.1.1.1): Joga no 'BlackHoleCluster'. A conexão morre aqui. |
-|    ▼                                                                              |
-+-----+-----------------------------------------------------------------------------+
-      │
-      ▼ (Se o tráfego for legítimo, tenta cruzar a interface virtual veth)
-+-----------------------------------------------------------------------------------+
-| 4. CAMADA L4 KERNEL (Host Ubuntu / Calico)                                        |
-|    │  ▲                                                                           |
-|    │  └── [Avalia o recurso 'NetworkPolicy']: O destino é o namespace istio-system? |
-|    │       - SIM: ALLOW (Pacote segue para o barramento da malha)                 |
-|    │       - NÃO (Bypass/IP Direto): DENY/DROP (Kernel mata o fluxo. TIMEOUT)     |
-|    ▼                                                                              |
-+-----+-----------------------------------------------------------------------------+
-      │
-      ▼ (Tráfego via mTLS interno trafega com segurança até a borda)
-+-----------------------------------------------------------------------------------+
-| 5. CAMADA DE BORDA CENTRALIZADA (Namespace: istio-system)                          |
-|    │                                                                              |
-|    └──► [Istio Egress Gateway]: Valida o VirtualService, extrai o SNI e faz       |
-|                                 o roteamento Passthrough limpo para a internet.   |
-+-----------------------------------------------------------------------------------+
-
 #### 🧪 Como Quebrar a Ilusão do Proxy e Provar os Bloqueios
 
 Para auditar e certificar que as duas ferramentas de segurança estão blindando o ambiente, utilize as duas contraprovas abaixo:
